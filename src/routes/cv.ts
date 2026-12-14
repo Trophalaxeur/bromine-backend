@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import { randomUUID } from 'node:crypto';
-import { readdir, readFile } from 'node:fs/promises';
+import { readdir, readFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
 import { requireAuth } from '../lib/auth-middleware.ts';
@@ -17,6 +17,7 @@ import { renderTailoredPdf, renderCommittedPdf } from '../lib/pdf.ts';
 import { logGeneration } from '../lib/logger.ts';
 import { startProgress, setPhase, setReady, setError, getProgress } from '../lib/progress.ts';
 import { config } from '../config.ts';
+import { shareToken } from './health.ts';
 import type { HonoEnv } from '../hono-env.ts';
 
 export const cvRoutes = new Hono<HonoEnv>();
@@ -444,5 +445,37 @@ cvRoutes.get('/cv/sessions', async (c) => {
     })
   );
 
-  return c.json({ sessions: sessions.filter((s) => s.brief !== null) });
+  // Newest first: slugs are date-prefixed, so a reverse lexical sort is a reverse chronological one.
+  return c.json({
+    sessions: sessions.filter((s) => s.brief !== null).sort((a, b) => b.slug.localeCompare(a.slug)),
+  });
+});
+
+cvRoutes.get('/cv/sessions/:slug/share', (c) => {
+  const slug = c.req.param('slug');
+  return c.json({ url: `/share/${slug}?token=${shareToken(slug)}` });
+});
+
+// Raw access to one tailored markdown file of a committed session (debug / manual export).
+cvRoutes.get('/cv/sessions/:slug/file', async (c) => {
+  const slug = c.req.param('slug');
+  const file = c.req.query('path') ?? 'brief.md';
+  const content = await readFile(path.join(tailoredDir(slug), file), 'utf-8').catch(() => null);
+  if (content === null) return c.json({ error: 'File not found' }, 404);
+  return c.text(content);
+});
+
+// Bulk cleanup of old committed sessions: cv/tailored/ grows with every application sent.
+cvRoutes.delete('/cv/sessions', async (c) => {
+  const olderThanDays = Number(c.req.query('olderThanDays') ?? 0);
+  const tailoredRoot = path.join(config.carbonNotesPath, 'cv', 'tailored');
+  const slugs = await readdir(tailoredRoot).catch(() => [] as string[]);
+
+  const cutoff = Date.now() - olderThanDays * 24 * 60 * 60 * 1000;
+  const expired = slugs.filter((slug) => new Date(slug.slice(0, 10)).getTime() < cutoff);
+  expired.forEach(async (slug) => {
+    await rm(tailoredDir(slug), { recursive: true });
+  });
+
+  return c.json({ deleted: expired.length });
 });
